@@ -1,0 +1,184 @@
+name: visual-regression-manual
+run-name: visual-regression/${{ inputs.request_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: 'Private source repo (owner/name)'
+        required: true
+        default: 'FuChuZhao/terminal-cascade-source-private'
+      source_ref:
+        description: 'Branch/tag/commit in source repo'
+        required: true
+        default: 'main'
+      artifact_name:
+        description: 'Artifact package name'
+        required: true
+        default: 'terminal-cascade-visual-regression'
+      scenario_set:
+        description: 'Scenario suite: core-10 | full-15'
+        required: true
+        default: 'full-15'
+      capture_profile:
+        description: 'Capture profile label'
+        required: true
+        default: 'real-gui-ubuntu2204-v2'
+      capture_backend:
+        description: 'Capture backend: real-gui | simulated'
+        required: true
+        default: 'real-gui'
+      require_real_gui:
+        description: 'Must run in real GUI desktop session'
+        required: true
+        default: 'true'
+      require_remote_runner:
+        description: 'Require GitHub-hosted remote runner'
+        required: true
+        default: 'true'
+      runner_labels_json:
+        description: 'Runner labels JSON array'
+        required: true
+        default: '["ubuntu-22.04"]'
+      expected_os:
+        description: 'Expected OS descriptor'
+        required: true
+        default: 'Ubuntu 22.04'
+      expected_session_type:
+        description: 'Expected XDG_SESSION_TYPE'
+        required: true
+        default: 'x11'
+      expected_desktop:
+        description: 'Expected XDG_CURRENT_DESKTOP'
+        required: true
+        default: 'ubuntu:GNOME'
+      expected_gnome_shell:
+        description: 'Expected gnome-shell version prefix'
+        required: true
+        default: 'GNOME Shell 42'
+      request_id:
+        description: 'Unique request id for traceability'
+        required: true
+        default: 'req-manual'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-capture:
+    runs-on: ${{ fromJson(inputs.runner_labels_json) }}
+    timeout-minutes: 60
+    steps:
+      - name: Validate runner type is remote
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "RUNNER_ENVIRONMENT=${RUNNER_ENVIRONMENT:-unset}"
+          if [[ "${{ inputs.require_remote_runner }}" == "true" ]]; then
+            [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]] || {
+              echo "runner is not github-hosted remote" >&2
+              exit 1
+            }
+          fi
+
+      - name: Prepare SSH key
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SOURCE_REPO_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+        env:
+          SOURCE_REPO_SSH_KEY: ${{ secrets.SOURCE_REPO_SSH_KEY }}
+
+      - name: Clone private source repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=accept-new" git clone --no-tags --depth 1 "git@github.com:${{ inputs.source_repo }}.git" source
+          cd source
+          GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=accept-new" git fetch --depth 1 origin "${{ inputs.source_ref }}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Install and start remote GUI desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          chmod +x tool/visual-capture/setup-remote-gui-session.sh
+          ./tool/visual-capture/setup-remote-gui-session.sh \
+            --env-file "$RUNNER_TEMP/tc-gui.env" \
+            --display ":99" \
+            --resolution "1920x1080x24" \
+            --terminal-count 6
+          cat "$RUNNER_TEMP/tc-gui.env" >> "$GITHUB_ENV"
+
+      - name: Validate required desktop environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "DISPLAY=${DISPLAY:-unset}"
+          echo "XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-unset}"
+          echo "XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-unset}"
+          echo "GNOME_SHELL=$(gnome-shell --version 2>/dev/null || echo unavailable)"
+          echo "GNOME_SHELL_PROCESS=$(pgrep -fa 'gnome-shell --x11' | head -n1 || true)"
+          echo "ENABLED_EXTS=$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || echo '[]')"
+          if [[ "${{ inputs.require_real_gui }}" != "true" ]]; then
+            exit 0
+          fi
+          [[ -n "${DISPLAY:-}" ]] || { echo "missing DISPLAY" >&2; exit 1; }
+          pgrep -fa 'gnome-shell --x11' >/dev/null || { echo "gnome-shell process not running" >&2; exit 1; }
+          gsettings get org.gnome.shell enabled-extensions 2>/dev/null | grep -q 'terminal-cascade@okret' || { echo "terminal-cascade extension not in enabled list" >&2; exit 1; }
+          [[ "${XDG_SESSION_TYPE:-}" == "${{ inputs.expected_session_type }}" ]] || {
+            echo "session type mismatch: got=${XDG_SESSION_TYPE:-unset}, want=${{ inputs.expected_session_type }}" >&2
+            exit 1
+          }
+          [[ "${XDG_CURRENT_DESKTOP:-}" == *"${{ inputs.expected_desktop }}"* ]] || {
+            echo "desktop mismatch: got=${XDG_CURRENT_DESKTOP:-unset}, want~=${{ inputs.expected_desktop }}" >&2
+            exit 1
+          }
+          OS_STR="$(lsb_release -ds 2>/dev/null || true)"
+          [[ "$OS_STR" == *"${{ inputs.expected_os }}"* ]] || {
+            echo "os mismatch: got=$OS_STR, want~=${{ inputs.expected_os }}" >&2
+            exit 1
+          }
+          SHELL_STR="$(gnome-shell --version 2>/dev/null || true)"
+          [[ "$SHELL_STR" == *"${{ inputs.expected_gnome_shell }}"* ]] || {
+            echo "gnome-shell mismatch: got=$SHELL_STR, want~=${{ inputs.expected_gnome_shell }}" >&2
+            exit 1
+          }
+
+      - name: Install visual dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pillow
+
+      - name: Run cloud visual suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          chmod +x tool/visual-capture/run-cloud-visual-suite.sh
+          ./tool/visual-capture/run-cloud-visual-suite.sh \
+            --scenario-set "${{ inputs.scenario_set }}" \
+            --artifact-dir "$RUNNER_TEMP/artifacts" \
+            --request-id "${{ inputs.request_id }}" \
+            --source-ref "${{ inputs.source_ref }}" \
+            --capture-profile "${{ inputs.capture_profile }}" \
+            --capture-backend "${{ inputs.capture_backend }}" \
+            --require-real-gui "${{ inputs.require_real_gui }}" \
+            --expected-os "${{ inputs.expected_os }}" \
+            --expected-session-type "${{ inputs.expected_session_type }}" \
+            --expected-desktop "${{ inputs.expected_desktop }}" \
+            --expected-gnome-shell "${{ inputs.expected_gnome_shell }}"
+
+      - name: Upload visual artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ runner.temp }}/artifacts
+          retention-days: 1
+          if-no-files-found: error
